@@ -1122,18 +1122,22 @@ class GenerationMixin:
         self,
         inputs: Optional[torch.Tensor] = None,
         generation_config: Optional[GenerationConfig] = None,
+        # 自定义对数处理器，用于在生成时进一步处理 logits ，例如添加约束等
         logits_processor: Optional[LogitsProcessorList] = None,
+        # 自定义的停止标准，控制何时停止，最大长度、生成特定 token 等
         stopping_criteria: Optional[StoppingCriteriaList] = None,
         prefix_allowed_tokens_fn: Optional[Callable[[int, torch.Tensor], List[int]]] = None,
-        synced_gpus: Optional[bool] = None,
-        dola_decoding: Optional[bool] = None,
-        mature_layer: Optional[int] = None,
-        base_layer: Optional[int] = None,
+        synced_gpus: Optional[bool] = None, # 是否在多 GPU 环境下同步生成过程
+        dola_decoding: Optional[bool] = None, # 启用 DOLA 解码策略
+        mature_layer: Optional[int] = None, # 成熟层，-1
+        base_layer: Optional[int] = None, # 早期层，0
+        # 候选的早期层列表，用于动态选择对比层。所有层
         candidate_premature_layers: Optional[List[int]] = None,
         relative_top: Optional[float] = 0.1,
+        # 对比解码，对比不同模型之间的输出，基线方法
         contrastive_decoding: Optional[bool] = None,
         student_model = None,
-        streamer: Optional["BaseStreamer"] = None,
+        streamer: Optional["BaseStreamer"] = None, # 流式生成
         **kwargs,
     ) -> Union[GenerateOutput, torch.LongTensor]:
         r"""
@@ -2656,22 +2660,27 @@ class GenerationMixin:
                 output_hidden_states=output_hidden_states,
                 early_exit_layers=early_exit_layers,
             )
-
+            # dict_outputs包含early_exit_layers的隐藏状态
+            # outputs包含注意力等
             if synced_gpus and this_peer_finished:
                 continue  # don't waste resources running the code we don't need
             if base_layer is not None:
+                # 提取base_layer（较低层）和mature_layer（较高层）的logits
                 base_logits = dict_outputs[base_layer][:, -1, :]
                 final_logits = dict_outputs[mature_layer][:, -1, :]
                 if relative_top > 0.0:
+                    # 过滤低概率token
                     final_logits = self.relative_top_filter(final_logits, relative_top)
                     base_logits = base_logits.log_softmax(dim=-1)
                     mask = final_logits[0] < -1e3
                     base_logits[0][mask] = -1e3
-
+                # 层对比实现
                 logits = final_logits - base_logits
                 next_token_logits = logits
             else:
-                # 1. Stacking all premature_layers into a new dimension
+                # 动态对比
+                # 1. 将所有candidate_premature_layers的logits堆叠
+                # 计算mature layer和premature layers的softmax分布
                 stacked_premature_layers = torch.stack([dict_outputs[i][:, -1, :] for i in candidate_premature_layers], dim=0)
 
                 # 2. Calculate the softmax values for mature_layer and all premature_layers
@@ -2685,7 +2694,7 @@ class GenerationMixin:
                 log_softmax_mature_layer = F.log_softmax(dict_outputs[mature_layer][:, -1, :], dim=-1)  # shape: (batch_size, num_features)
                 log_softmax_premature_layers = F.log_softmax(stacked_premature_layers, dim=-1)  # shape: (num_premature_layers, batch_size, num_features)
 
-                # 5. Calculate the KL divergences and then the JS divergences
+                # 5. 计算JSD
                 kl1 = F.kl_div(log_softmax_mature_layer[None, :, :], M, reduction='none').mean(-1)  # shape: (num_premature_layers, batch_size)
                 kl2 = F.kl_div(log_softmax_premature_layers, M, reduction='none').mean(-1)  # shape: (num_premature_layers, batch_size)
                 js_divs = 0.5 * (kl1 + kl2)  # shape: (num_premature_layers, batch_size)

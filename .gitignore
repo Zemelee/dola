@@ -8,6 +8,7 @@ __pycache__/
 # C extensions
 *.so
 
+llama
 # tests and logs
 tests/fixtures/cached_*_text.txt
 logs/
