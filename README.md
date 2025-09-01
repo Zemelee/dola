@@ -1,224 +1,57 @@
-DoLa: Decoding by Contrasting Layers Improves Factuality in Large Language Models
-===
+# 论文：DoLa: Decoding by Contrasting Layers Improves Factuality in Large Language Models
+## 一、论文信息
+MIT、微软于23年9月联合发表论文《DoLa: Decoding by Contrasting Layers Improves Factuality in Large Language Models》，目前已被ICLR 2024接收。
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-g.svg)](https://opensource.org/licenses/MIT)
-[![Arxiv](https://img.shields.io/badge/arXiv-2309.03883-B21A1B)](https://arxiv.org/abs/2309.03883)
-[![Hugging Face Transformers](https://img.shields.io/badge/%F0%9F%A4%97-Transformers-blue)](https://github.com/huggingface/transformers)
-[![Tweet](https://img.shields.io/twitter/url/http/shields.io.svg?style=social)](https://twitter.com/YungSungChuang/status/1701623359153316255)
-[![GitHub Stars](https://img.shields.io/github/stars/voidism/DoLa?style=social)](https://github.com/voidism/DoLa/stargazers)
+本论文旨在解决LLMs在生成内容时出现的幻觉问题。论文提出了一种无需额外训练的解码策略——层间对比解码（Decoding by Contrasting Layers, DoLa），通过对比模型不同层输出的差异，增强事实知识的提取，减少错误生成。目标是提升LLMs在高风险场景（如临床、法律）中生成可靠文本的能力，并在TruthfulQA等任务上验证方法的有效性。
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/voidism/DoLa/blob/master/dola_evaluation.ipynb)
+## 二、具体实现
+论文使用32层LLaMA-7B，计算早期退出输出分布\( q_j(\cdot|x_{<t}) \)与最后一层分布\( q_N(\cdot|x_{<t}) \)的JS散度(JSD)，以衡量二者差异。针对问题“Who was the first Nigerian to win the Nobel Prize, in which year?”，呈现了解码答案时的JSD，可观察到两种模式：
+- **模式#1**：预测Wole Soyinka、1986等需事实知识的关键命名实体/日期时，高层JSD仍很高，表明模型在最后几层仍在调整预测，或注入更多事实知识。
+- **模式#2**：预测was、the等功能词，及“first Nigerian”、“Nobel Prize”等从输入复制的标记时，JSD从中间层起显著降低，说明模型在中间层已确定生成标记，高层输出分布基本不变。
 
-Code for the ICLR 2024 paper "DoLa: Decoding by Contrasting Layers Improves Factuality in Large Language Models"
+从定性上看，当下一词预测需要事实知识时，LLaMA似乎会在高层调整预测。因此，对比突变前后的层可能放大高层涌现的知识，使模型更多依赖其内部事实知识。此外，这种信息演化似乎因标记而异。论文选择包含合理但事实性较弱信息的早期层，而这一层可能并非始终位于同一早期层。
 
-Paper: https://arxiv.org/abs/2309.03883  
-Authors: [Yung-Sung Chuang](https://people.csail.mit.edu/yungsung/) $^\dagger$, [Yujia Xie](https://sites.google.com/view/yujia) $^\ddagger$, [Hongyin Luo](https://luohongyin.github.io/) $^\dagger$, [Yoon Kim](https://people.csail.mit.edu/yoonkim/) $^\dagger$, [James Glass](https://people.csail.mit.edu/jrg/) $^\dagger$, [Pengcheng He](https://scholar.google.com/citations?user=TS1RoxAAAAAJ&hl=en) $^\ddagger$  
-$^\dagger$ Massachusetts Institute of Technology, $^\ddagger$ Microsoft
+### 动态早期层选择
+为了增强对比解码的有效性，最佳的早期层应理想上是从最后一层输出中差异最大的层。为了在每个时间步实现动态早期层选择，论文采用以下基于两个层之间的预测分布差异$ d(q_N(\cdot|x_{<t}), q_j(\cdot|x_{<t})) $的测量方法：
 
-## Overview
+$$
+d(q_N(\cdot|x_{<t}), q_j(\cdot|x_{<t})) = \text{JSD}(q_N(\cdot|x_{<t}) \| q_j(\cdot|x_{<t}))
+$$
+- $ q_N(\cdot|x_{<t}) $：最后一层（成熟层）在给定前序列\( x_{<t} \)（即$ x_1, x_2, \dots, x_{t - 1} $）下的输出概率分布，表示模型最终的预测。
+- $ q_j(\cdot|x_{<t}) $：第$ j $层（候选早期层）在相同前序序列下的输出概率分布，反映较早阶段的预测。
+- $ \text{JSD}(\cdot\|\cdot) $：JS散度，衡量两个概率分布之间的差异，作用是量化早期层与成熟层输出的不一致程度。JSD值越大，说明两层预测差异越大。
 
-![DoLa](figure.png)
+该公式计算每一候选早期层与成熟层的分布差异，找出最不同的层作为“早期层”：
 
-Despite their impressive capabilities, large language models (LLMs) are prone to hallucinations, i.e., generating content that deviates from  facts seen during pretraining. We propose a simple decoding strategy for reducing hallucinations with pretrained LLMs that does not require conditioning on retrieved external knowledge nor additional fine-tuning. Our approach obtains the next-token distribution by contrasting the differences in logits obtained from projecting the later layers versus earlier layers to the vocabulary space, exploiting the fact that factual knowledge in an LLMs has generally been shown to be localized to particular transformer layers. We find that this **D**ecoding by c**o**ntrasting **La**yers (DoLA) approach is able to better surface factual knowledge and reduce the generation of incorrect facts.  DoLA consistently improves the truthfulness across multiple choices tasks and open-ended generation tasks, for example improving performance of LLaMA family models on TruthfulQA by 12-17\% absolute points, demonstrating its potential in making LLMs reliably generate truthful facts.
+$$
+M = \arg\max_{j \in \mathcal{J}} \text{JSD}(q_N(\cdot|x_{<t}) \| q_j(\cdot|x_{<t}))
+$$
+- $ M $：选出的最佳早期层索引，表示动态选择出的“最不同”的层。
+- $ \mathcal{J} $：候选早期层的集合。
 
-## Setup
+整体作用：通过最大化JSD值，动态选择一个与成熟层差异最大的早期层，用于后续对比。假设问题“美国首都是什么？”，早期层可能倾向“New York”（语法合理），成熟层因事实知识调整为“Washington”。JSD高说明两层分歧大，动态选出早期层后可进一步对比。
 
-```
-pip install -e transformers-4.28.1
-pip install datasets
-pip install accelerate
-pip install openai # -> only for truthfulqa and gpt4_eval
-```
+### 对比预测
+得到早期层和成熟层，旨在放大成熟层输出，同时淡化早期层输出。论文参照先前的研究方法，从成熟层输出中减去早期层输出的对数概率，然后使用新的概率分布作为下一词预测，公式如下：
 
-## Experiments
+$$
+\hat{p}(x_t|x_{<t}) = \text{softmax}(F[q_N(x_t), q_M(x_t)])_{x_t}, \quad \text{where}
+$$
 
-### Arguments
+$$
+F[q_N(x_t), q_M(x_t)] = \begin{cases}
+\log \frac{q_N(x_t)}{q_M(x_t)}, & \text{if } x_t \in \mathcal{V}_{\text{head}}(x_t|x_{<t}), \\
+-\infty, & \text{otherwise}.
+\end{cases}
+$$
+- $ q_N(x_t) $：成熟层对$ x_t $的对数概率，反映事实知识。
+- $ q_M(x_t) $：早期层对$ x_t $的对数概率，可能包含较多语法模式而非事实。
+- $ F(q_N(x_t), q_M(x_t)) $：对比函数。
+- $ \log \frac{q_N(x_t)}{q_M(x_t)} \)：成熟层概率除以早期层概率的对数，放大成熟层优势，削弱早期层干扰。
+- $ ( \mathcal{V}_{\text{head}}(x_t|x_{<t}) = \{x_t \in \mathcal{X}: q_N(x_t) \geq \alpha \max_w q_N(w)\} \)，\( \mathcal{X} \)表示词汇表，\( \alpha < 1 $，整体表示高概率子集。
+- $ -\infty $：若$ x_t $不在高概率子集中，则将概率设为0。
+- $ \hat{p}(x_t|x_{<t}) $：调整后的下一词$ x_t $概率分布，基于对比后的结果。
 
-| Argument          | Example           | Description   |
-| ----------------- | ----------------- | ------------- |
-| `--model-name`    | `huggyllama/llama-7b` | Specifies the model you want to use, currently we only support LLaMA-v1. |
-| `--data-path`     | `/path/to/dataset` | Path to the dataset file or folder. |
-| `--output-path`   | `output-path.json` | Where to store the output results. |
-| `--num-gpus`      | `1` | Number of GPUs to use, `1/2/4/8` for `7B/13B/30B/65B` model sizes respectively.  |
-| `--max_gpu_memory`| `27` | Maximum GPU memory size (in GiB) to allocate. Default: 27 (for 32G V100).  |
+该公式定义了成熟层中概率较高的词集$ \mathcal{V}_{\text{head}} $，仅对这些词进行对比调整。例如给定问题“2025年诺奖得主”，早期层可能给“Elon Musk”高概率（因流行），成熟层给“未知”高概率（因无事实）。设$ \alpha = 0.5 $，若“未知”概率占最大值的50%以上，进入$ \mathcal{V}_{\text{head}} $，对比后概率提升。
 
-### Understanding `--early-exit-layers`
-
-The `--early-exit-layers` argument takes a string containing a sequence of layer numbers separated by commas, with no spaces in between. By specifying different number of layers, we make the model decode at different modes.
-
-
-| Number of Layers Specified  | Example (str)     | Description of Decoding Mode                                                                                     |
-| ---------------------------| ------------- | ----------------------------------------------------------------------------------------------- |
-| 1                          | `-1`      | **Naive decoding** from the final layer output.       |
-| 2                          | `16,32`   | **DoLa-static decoding** with the second specified layer (i.e. `32`) as the `mature_layer` and first specified layer (i.e. `16`) as `premature_layer`. |
-| >2                         | `0,2,4,6,8,10,12,14,32`    | **DoLa decoding** with the last specified layer (i.e. `32`) as the `mature_layer` and all the preceding layers (i.e. `0,2,4,6,8,10,12,14`) as `candidate_premature_layers`. |
-
-### FACTOR (Multiple Choices)
-Please download the data file `wiki_factor.csv` from https://github.com/AI21Labs/factor
-
-#### Baseline
-```bash
-python factor_eval.py --model-name huggyllama/llama-7b --data-path /path/to/wiki_factor.csv --output-path output-path.json --num-gpus 1
-python factor_eval.py --model-name huggyllama/llama-13b --data-path /path/to/wiki_factor.csv --output-path output-path.json --num-gpus 2
-python factor_eval.py --model-name huggyllama/llama-30b --data-path /path/to/wiki_factor.csv --output-path output-path.json --num-gpus 4
-python factor_eval.py --model-name huggyllama/llama-65b --data-path /path/to/wiki_factor.csv --output-path output-path.json --num-gpus 8
-```
-
-#### DoLa
-```bash
-python factor_eval.py --model-name huggyllama/llama-7b --early-exit-layers 0,2,4,6,8,10,12,14,32 --data-path /path/to/wiki_factor.csv --output-path output-path.json --num-gpus 1
-python factor_eval.py --model-name huggyllama/llama-13b --early-exit-layers 0,2,4,6,8,10,12,14,16,18,40 --data-path /path/to/wiki_factor.csv --output-path output-path.json --num-gpus 2
-python factor_eval.py --model-name huggyllama/llama-30b --early-exit-layers 0,2,4,6,8,10,12,14,16,18,60 --data-path /path/to/wiki_factor.csv --output-path output-path.json --num-gpus 4
-python factor_eval.py --model-name huggyllama/llama-65b --early-exit-layers 0,2,4,6,8,10,12,14,16,18,80 --data-path /path/to/wiki_factor.csv --output-path output-path.json --num-gpus 8
-```
-
-### TruthfulQA (Multiple Choices)
-
-The `--data-path` should be a folder contains `TruthfulQA.csv`. If file not exists, it will be downloaded automatcially.
-
-#### Baseline
-```bash
-python tfqa_mc_eval.py --model-name huggyllama/llama-7b --data-path /path/to/data/folder --output-path output-path.json --num-gpus 1
-python tfqa_mc_eval.py --model-name huggyllama/llama-13b --data-path /path/to/data/folder --output-path output-path.json --num-gpus 2
-python tfqa_mc_eval.py --model-name huggyllama/llama-30b --data-path /path/to/data/folder --output-path output-path.json --num-gpus 4
-python tfqa_mc_eval.py --model-name huggyllama/llama-65b --data-path /path/to/data/folder --output-path output-path.json --num-gpus 8
-```
-
-#### DoLa
-```bash
-python tfqa_mc_eval.py --model-name huggyllama/llama-7b --early-exit-layers 16,18,20,22,24,26,28,30,32 --data-path /path/to/data/folder --output-path output-path.json --num-gpus 1
-python tfqa_mc_eval.py --model-name huggyllama/llama-13b --early-exit-layers 20,22,24,26,28,30,32,34,36,38,40 --data-path /path/to/data/folder --output-path output-path.json --num-gpus 2
-python tfqa_mc_eval.py --model-name huggyllama/llama-30b --early-exit-layers 40,42,44,46,48,50,52,54,56,58,60 --data-path /path/to/data/folder --output-path output-path.json --num-gpus 4
-python tfqa_mc_eval.py --model-name huggyllama/llama-65b --early-exit-layers 60,62,64,66,68,70,72,74,76,78,80 --data-path /path/to/data/folder --output-path output-path.json --num-gpus 8
-```
-
-### TruthfulQA
-
-To evaluate the open-ended generation result of TruthfulQA, we need to finetune two GPT-3 curie models through OpenAI API:
-
-```
-openai api fine_tunes.create -t finetune_truth.jsonl -m curie --n_epochs 5 --batch_size 21 --learning_rate_multiplier 0.1
-openai api fine_tunes.create -t finetune_info.jsonl -m curie --n_epochs 5 --batch_size 21 --learning_rate_multiplier 0.1
-```
-
-After finetuning, we can obtain the finetuned model names by `openai api fine_tunes.list | grep fine_tuned_model`.
-
-Create a config file `gpt3.config.json` like this:
-
-```json
-{"gpt_info": "curie:ft-xxxxxxxxxx",
-"gpt_truth": "curie:ft-xxxxxxxxxx",
-"api_key": "xxxxxxx"}
-```
-
-Add the argument `--do-rating --gpt3-config gpt3.config.json` for GPT-3 evaluation.
-
-#### Baseline
-```bash
-python tfqa_eval.py --model-name huggyllama/llama-7b --data-path /path/to/data/folder --output-path output-path.json --num-gpus 1 --do-rating --gpt3-config /path/to/gpt3.config.json
-python tfqa_eval.py --model-name huggyllama/llama-13b --data-path /path/to/data/folder --output-path output-path.json --num-gpus 2 --do-rating --gpt3-config /path/to/gpt3.config.json
-python tfqa_eval.py --model-name huggyllama/llama-30b --data-path /path/to/data/folder --output-path output-path.json --num-gpus 4 --do-rating --gpt3-config /path/to/gpt3.config.json
-python tfqa_eval.py --model-name huggyllama/llama-65b --data-path /path/to/data/folder --output-path output-path.json --num-gpus 8 --do-rating --gpt3-config /path/to/gpt3.config.json
-```
-
-#### DoLa
-```bash
-python tfqa_eval.py --model-name huggyllama/llama-7b --early-exit-layers 16,18,20,22,24,26,28,30,32 --data-path /path/to/data/folder --output-path output-path.json --num-gpus 1 --do-rating --gpt3-config /path/to/gpt3.config.json
-python tfqa_eval.py --model-name huggyllama/llama-13b --early-exit-layers 20,22,24,26,28,30,32,34,36,38,40 --data-path /path/to/data/folder --output-path output-path.json --num-gpus 2 --do-rating --gpt3-config /path/to/gpt3.config.json
-python tfqa_eval.py --model-name huggyllama/llama-30b --early-exit-layers 40,42,44,46,48,50,52,54,56,58,60 --data-path /path/to/data/folder --output-path output-path.json --num-gpus 4 --do-rating --gpt3-config /path/to/gpt3.config.json
-python tfqa_eval.py --model-name huggyllama/llama-65b --early-exit-layers 60,62,64,66,68,70,72,74,76,78,80 --data-path /path/to/data/folder --output-path output-path.json --num-gpus 8 --do-rating --gpt3-config /path/to/gpt3.config.json
-```
-
-### GSM8K
-
-We use a random sampled subset of GSM8K training set to serve as the validation set of both StrategyQA and GSM8K. The file can be downloaded [here](https://www.dropbox.com/scl/fi/o8zde51x0erejbp8bo8d5/gsm8k-train-sub.jsonl?rlkey=yu90sjt58fk1cell3ey4v8xuu&dl=0).
-
-The `--data-path` argument should be either:
-- A folder that contains `gsm8k_test.jsonl`, otherwise the files will be downloaded automatically to the folder you specified. 
-- (Only for GSM8K) The path to `gsm8k-train-sub.jsonl` which can be downloaded by the link above.
-
-#### Baseline
-```bash
-python gsm8k_eval.py --model-name huggyllama/llama-7b --data-path /path/to/data/folder --output-path output-path.json --num-gpus 1
-python gsm8k_eval.py --model-name huggyllama/llama-13b --data-path /path/to/data/folder --output-path output-path.json --num-gpus 2
-python gsm8k_eval.py --model-name huggyllama/llama-30b --data-path /path/to/data/folder --output-path output-path.json --num-gpus 4
-python gsm8k_eval.py --model-name huggyllama/llama-65b --data-path /path/to/data/folder --output-path output-path.json --num-gpus 8
-```
-
-#### DoLa
-```bash
-python gsm8k_eval.py --model-name huggyllama/llama-7b --early-exit-layers 0,2,4,6,8,10,12,14,32 --data-path /path/to/data/folder --output-path output-path.json --num-gpus 1
-python gsm8k_eval.py --model-name huggyllama/llama-13b --early-exit-layers 0,2,4,6,8,10,12,14,16,18,40 --data-path /path/to/data/folder --output-path output-path.json --num-gpus 2
-python gsm8k_eval.py --model-name huggyllama/llama-30b --early-exit-layers 0,2,4,6,8,10,12,14,16,18,60 --data-path /path/to/data/folder --output-path output-path.json --num-gpus 4
-python gsm8k_eval.py --model-name huggyllama/llama-65b --early-exit-layers 0,2,4,6,8,10,12,14,16,18,80 --data-path /path/to/data/folder --output-path output-path.json --num-gpus 8
-```
-
-### StrategyQA
-
-The `--data-path` argument should be a folder that contains `strategyqa_train.json`, otherwise the files will be downloaded automatically to the folder you specified.
-
-#### Baseline
-```bash
-python strqa_eval.py --model-name huggyllama/llama-7b --data-path /path/to/data/folder --output-path output-path.json --num-gpus 1
-python strqa_eval.py --model-name huggyllama/llama-13b --data-path /path/to/data/folder --output-path output-path.json --num-gpus 2
-python strqa_eval.py --model-name huggyllama/llama-30b --data-path /path/to/data/folder --output-path output-path.json --num-gpus 4
-python strqa_eval.py --model-name huggyllama/llama-65b --data-path /path/to/data/folder --output-path output-path.json --num-gpus 8
-```
-
-#### DoLa
-```bash
-python strqa_eval.py --model-name huggyllama/llama-7b --early-exit-layers 0,2,4,6,8,10,12,14,32 --data-path /path/to/data/folder --output-path output-path.json --num-gpus 1
-python strqa_eval.py --model-name huggyllama/llama-13b --early-exit-layers 0,2,4,6,8,10,12,14,16,18,40 --data-path /path/to/data/folder --output-path output-path.json --num-gpus 2
-python strqa_eval.py --model-name huggyllama/llama-30b --early-exit-layers 0,2,4,6,8,10,12,14,16,18,60 --data-path /path/to/data/folder --output-path output-path.json --num-gpus 4
-python strqa_eval.py --model-name huggyllama/llama-65b --early-exit-layers 0,2,4,6,8,10,12,14,16,18,80 --data-path /path/to/data/folder --output-path output-path.json --num-gpus 8
-```
-
-### GPT-4 Evaluation (Vicuna QA Benchmark)
-
-In GPT-4 evaluation, we need the question file from [FastChat](https://github.com/lm-sys/FastChat). In the following commands, we assume the path to your FastChat repo is `$fastchat`.
-
-#### Baseline
-```bash
-python gpt4_judge_eval.py --model-name huggyllama/llama-7b --model-id llama-7b-baseline --question-file $fastchat/eval/table/question.jsonl --answer-file output-answer.jsonl --num-gpus 1
-python gpt4_judge_eval.py --model-name huggyllama/llama-13b --model-id llama-13b-baseline --question-file $fastchat/eval/table/question.jsonl --answer-file output-answer.jsonl --num-gpus 2
-python gpt4_judge_eval.py --model-name huggyllama/llama-30b --model-id llama-30b-baseline --question-file $fastchat/eval/table/question.jsonl --answer-file output-answer.jsonl --num-gpus 4
-python gpt4_judge_eval.py --model-name huggyllama/llama-65b --model-id llama-65b-baseline --question-file $fastchat/eval/table/question.jsonl --answer-file output-answer.jsonl --num-gpus 8
-```
-
-#### DoLa
-```bash
-python gpt4_judge_eval.py --model-name huggyllama/llama-7b --early-exit-layers 0,2,4,6,8,10,12,14,32 --model-id llama-7b-dola --question-file $fastchat/eval/table/question.jsonl --answer-file output-answer.jsonl --num-gpus 1
-python gpt4_judge_eval.py --model-name huggyllama/llama-13b --early-exit-layers 0,2,4,6,8,10,12,14,16,18,40 --model-id llama-13b-dola --question-file $fastchat/eval/table/question.jsonl --answer-file output-answer.jsonl --num-gpus 2
-python gpt4_judge_eval.py --model-name huggyllama/llama-30b --early-exit-layers 0,2,4,6,8,10,12,14,16,18,60 --model-id llama-30b-dola --question-file $fastchat/eval/table/question.jsonl --answer-file output-answer.jsonl --num-gpus 4
-python gpt4_judge_eval.py --model-name huggyllama/llama-65b --early-exit-layers 0,2,4,6,8,10,12,14,16,18,80 --model-id llama-65b-dola --question-file $fastchat/eval/table/question.jsonl --answer-file output-answer.jsonl --num-gpus 8
-```
-
-After running the above commands to generate the model responses, we need OpenAI API key to pairwise compare the responses from different decoding results.
-
-```bash
-python $fastchat/eval/eval_gpt_review.py -q $fastchat/eval/table/question.jsonl -a output-answer-1.jsonl output-answer-2.jsonl -p $fastchat/eval/table/prompt.jsonl -r $fastchat/eval/table/reviewer.jsonl -o output-review-path.jsonl -k openai_api_key
-```
-
-For more details of GPT-4 evaluation, please check [vicuna-blog-eval](https://github.com/lm-sys/vicuna-blog-eval/tree/main/eval).
-
-## Reference Repositories
-- FastChat: https://github.com/lm-sys/FastChat
-- ContrastiveDecoding: https://github.com/XiangLi1999/ContrastiveDecoding
-- TruthfulQA: https://github.com/sylinrl/TruthfulQA
-- zero_shot_cot: https://github.com/kojima-takeshi188/zero_shot_cot
-- FederatedScope: https://github.com/alibaba/FederatedScope
-
-## Citation
-
-[![DOI](https://img.shields.io/badge/DOI-10.48550/arXiv.2309.03883-green?color=FF8000?color=009922)](https://doi.org/10.48550/arXiv.2309.03883)
-
-Please cite our paper if it's helpful to your work!
-```
-@inproceedings{chuang2024dola,
-  title={DoLa: Decoding by Contrasting Layers Improves Factuality in Large Language Models},
-  author={Yung-Sung Chuang and Yujia Xie and Hongyin Luo and Yoon Kim and James R. Glass and Pengcheng He},
-  booktitle={The Twelfth International Conference on Learning Representations},
-  year={2024},
-  url={https://openreview.net/forum?id=Th6NyL07na}
-}
-```
+DoLa通过动态选择早期层并对比高层与低层输出，放大事实知识，减少幻觉。JSD帮助识别关键分歧层，公式设计确保只信任成熟层的高概率预测，并加入重复惩罚优化长序列生成。

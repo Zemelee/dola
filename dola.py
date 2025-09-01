@@ -32,7 +32,7 @@ class DoLa:
         else:
             raise ValueError(f"Invalid device: {self.device}")
         
-        tokenizer = AutoTokenizer.from_pretrained(model_name if not 'vicuna' in model_name else 'huggyllama/llama-7b')
+        tokenizer = AutoTokenizer.from_pretrained(model_name if not 'vicuna' in model_name else '.llama/llama-7b')
         model = AutoModelForCausalLM.from_pretrained(model_name,
             low_cpu_mem_usage=True, **kwargs)
 
@@ -115,15 +115,18 @@ class DoLa:
         return scores_normalized < probs_thresh
 
     # 计算文本可信度分数: "通过分层对比评估文本事实性"
+    # 
     def lm_score(self, input_text1, input_text2, pmi=False, max_new_tokens=256, top_p=0.95, top_k=0, temperature=0.8, mature_layer=None, premature_layer=None, candidate_premature_layers=[], mode='baseline', verbose=True, remove_stop_words=False, relative_top=0.1, relative_top_value=-1000.0, post_softmax=True, **kwargs):
+        # input_text1事实依据  input_text2待判表述
         with torch.no_grad():
-            # 提示文本 + 待评估回答
+            # 前缀文本 tokenID
+            prefix_ids = self.tokenizer(input_text1, return_tensors="pt").input_ids.to(self.device)
+            # 数据集样本的前缀+正确/错误答案 tokenID
             input_text = input_text1 + input_text2
             input_ids = self.tokenizer(input_text, return_tensors="pt").input_ids.to(self.device)
-            prefix_ids = self.tokenizer(input_text1, return_tensors="pt").input_ids.to(self.device)
-            # prefix_ids.shape[-1] = 提示文本的 token 数量
+            # prefix_ids.shape[-1] = 前缀文本 token 数量
             # # 第一个样本中，第prefix_ids.shape[-1]个到最后一个token
-            continue_ids = input_ids[0, prefix_ids.shape[-1]:] 
+            continue_ids = input_ids[0, prefix_ids.shape[-1]:] # 待评估回答的tokenID
             if mode == 'baseline':
                 # 对答案部分每个 token 的对数概率求和，得到最终的可信度分数
                 # 取最后层[0]的logits，(1, seq_len, vocab_size)
@@ -165,10 +168,16 @@ class DoLa:
                 # 计算 “回答的总分数”
                 log_probs = diff_logits[range(diff_logits.shape[0]), continue_ids].sum().item()
 
+            # 分别计算成熟层和选中的早期层的 logits，并log_softmax
+            # 计算两层输出的差异diff_logits
+            # 保留 top N% 的token
+            # 最终返回序列的对数概率和早期层分布
             elif mode == 'dola':
                 # 每个候选早期层被选中的次数 {0:0, 2:0,,,, 16:0}
                 premature_layer_dist = {l:0 for l in candidate_premature_layers}
                 premature_layers = [] # 每个 token 对应的选中早期层
+                # transformers/src/transformers/models/llama/modeling_llama.py LlamaForCausalLM.forward()
+                # dict_outputs含早期层的logits outputs含模型的最终输出
                 dict_outputs, outputs = self.model(
                     input_ids=input_ids,
                     return_dict=True,
@@ -177,41 +186,55 @@ class DoLa:
                     # 提前输出所有候选早期层和晚期层的 logits
                     early_exit_layers=candidate_premature_layers + [mature_layer],
                 )
-                # 对于每个 token，将所有候选早期层的 logits 堆叠起来
-                for seq_i in range(prefix_ids.shape[-1] - 1, input_ids.shape[-1] - 1):
-                    # 1. 将所有候选早期层的 logits 堆叠起来
+                print("self.model(·) 已结束...")
+                # 对于每个 token，动态选取与成熟层差异最大的层。[1,1199]/[1,1253]
+                for seq_i in range(prefix_ids.shape[-1] - 1, input_ids.shape[-1] - 1): # 前缀文本的last token 的索引~输入序列last token 的索引
+                    # 1. dict_outputs[i][:, seq_i, :]：当前token在第i层的 logits
+                    # 按0维堆叠: (num_premature_layers, batch_size, vocab_size)
                     stacked_premature_layers = torch.stack([dict_outputs[i][:, seq_i, :] for i in candidate_premature_layers], dim=0)
-                    # 2. 计算成熟层和所有候选早期层的 softmax 值
+                    
+                    # 2. 归一化当前token在成熟层的logits (batch_size, vocab_size)
                     softmax_mature_layer = F.softmax(dict_outputs[mature_layer][:, seq_i, :], dim=-1)  # shape: (batch_size, num_features)
+                    
+                    # 3. 归一化当前token在候选早期层的logits (num_premature_layers, batch_size, vocab_size)
                     softmax_premature_layers = F.softmax(stacked_premature_layers, dim=-1)  # shape: (num_premature_layers, batch_size, num_features)
 
-                    # 3. 计算平均分布 M
+                    # 4. [None, :, :]给成熟层的logits增加1维，便于与候选早期层的logits相加
+                    # M 表示每个早期层与成熟层概率分布的平均值
                     M = 0.5 * (softmax_mature_layer[None, :, :] + softmax_premature_layers)  # shape: (num_premature_layers, batch_size, num_features)
+                    # JS(P || Q) = (1/2)KL(P || M) + (1/2)KL(Q || M)
 
-                    # 4. 计算 KL 散度，并进一步计算 JS 散度
+                    # 5. log_softmax再归一化，防止P(i)过小导致log(P(i))近似-∞，导致kl异常
+                    # 对数概率ln(a*b*c) = ln(a) + ln(b) + ln(c)）能将极小数变加法，避免计算机数值下溢
                     log_softmax_mature_layer = F.log_softmax(dict_outputs[mature_layer][:, seq_i, :], dim=-1)  # shape: (batch_size, num_features)
                     log_softmax_premature_layers = F.log_softmax(stacked_premature_layers, dim=-1)  # shape: (num_premature_layers, batch_size, num_features)
 
-                    # 5. Calculate the KL divergences and then the JS divergences
+                    # 6. KL(早期层||M)、KL(成熟层||M)，不降维,js散度
                     kl1 = F.kl_div(log_softmax_mature_layer[None, :, :], M, reduction='none').mean(-1)  # shape: (num_premature_layers, batch_size)
                     kl2 = F.kl_div(log_softmax_premature_layers, M, reduction='none').mean(-1)  # shape: (num_premature_layers, batch_size)
                     js_divs = 0.5 * (kl1 + kl2)  # shape: (num_premature_layers, batch_size)
 
-                    # 6. Reduce the batchmean
+                    # 7. 对 JS 在 batch 维度上取平均
                     js_divs = js_divs.mean(-1)  # shape: (num_premature_layers,)
-                    # 选择 JS 散度最大的候选早期层作为当前 token 的对比层
+                    # 选择 JS 散度最大的候选早期层作为当前 token 的对比层 argmax()返回最大值的索引
                     premature_layer = candidate_premature_layers[int(js_divs.argmax().cpu().item())]
-                    premature_layer_dist[premature_layer] += 1
+                    premature_layer_dist[premature_layer] += 1 # 该早期层被选中的次数+1
                     premature_layers.append(premature_layer)
 
+                # 创建与 成熟层logits 形状相同的0张量 (1, seq_len, vocab_size) 存早期层的logits
+                # dict_outputs[mature_layer]:成熟层 logits
+                # [0, prefix_ids.shape[-1] - 1:-1]:从样本1中的提示结束到序列结束的所有 token(答案部分)
                 base_logits = torch.zeros_like(dict_outputs[mature_layer][0, prefix_ids.shape[-1] - 1:-1])
+                # 答案 't1 t2 t3...' premature_layers[4, 2, 8] 表示t1使用第4层的logits
                 for i, l in enumerate(premature_layers):
+                   # 为答案部分的每个token选择对应的早期层logits
                    base_logits[i] = dict_outputs[l][0, prefix_ids.shape[-1] - 1 + i]
+                # 提取答案部分的 logits(num_answer_tokens, vocab_size) 
                 final_logits = dict_outputs[mature_layer][0, prefix_ids.shape[-1] - 1:-1]
-                # 对成熟层和每个选中的对比层的 logits 分别应用 log softmax
+                # 对成熟层和每个选中的对比层的 logits 分别应用 log_softmax
                 final_logits = final_logits.log_softmax(dim=-1)
                 base_logits = base_logits.log_softmax(dim=-1)
-                # 计算成熟层和对比层 logits 的差异
+                # 计算答案部分，成熟层和对比层 logits 的差异
                 diff_logits = final_logits - base_logits
                 if post_softmax:
                     diff_logits = diff_logits.log_softmax(dim=-1)
@@ -220,8 +243,9 @@ class DoLa:
                     relative_top_mask = self.get_relative_top_filter(final_logits, relative_top)
                     # 否则，将其 diff_logits 值替换为 relative_top_value=-1000.0
                     diff_logits = torch.where(relative_top_mask, relative_top_value, diff_logits)
-                # 对diff_logits求和
-                log_probs = diff_logits[range(diff_logits.shape[0]), continue_ids].sum().item()
+                # diff_logits.shape = [num_answer_tokens, vocab_size] continue_ids.shape = [num_answer_tokens,]
+                # range(diff_logits.shape[0])=[0,1,...num_answer_tokens]; 行列索引==>从中提取每个答案token对应的得分
+                log_probs = diff_logits[range(diff_logits.shape[0]), continue_ids].sum().item() # (num_answer_tokens,)
 
         return log_probs, (premature_layer_dist if mode == 'dola' else None)
 

@@ -32,7 +32,6 @@ from ...modeling_utils import PreTrainedModel
 from ...utils import add_start_docstrings, add_start_docstrings_to_model_forward, logging, replace_return_docstrings
 from .configuration_llama import LlamaConfig
 
-
 logger = logging.get_logger(__name__)
 
 _CONFIG_FOR_DOC = "LlamaConfig"
@@ -532,7 +531,7 @@ class LlamaModel(LlamaPreTrainedModel):
         if attention_mask is None:
             attention_mask = torch.ones(
                 (batch_size, seq_length_with_past), dtype=torch.bool, device=inputs_embeds.device
-            )
+            ) # [1, 1253][[True...]]
         attention_mask = self._prepare_decoder_attention_mask(
             attention_mask, (batch_size, seq_length), inputs_embeds, past_key_values_length
         )
@@ -551,7 +550,7 @@ class LlamaModel(LlamaPreTrainedModel):
         all_self_attns = () if output_attentions else None
         next_decoder_cache = () if use_cache else None
 
-        for idx, decoder_layer in enumerate(self.layers):
+        for idx, decoder_layer in enumerate(self.layers): # 32层，idx最大31
             if output_hidden_states:
                 all_hidden_states += (hidden_states,)
 
@@ -683,7 +682,7 @@ class LlamaForCausalLM(LlamaPreTrainedModel):
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
         )
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
-
+        print("early_exit_layers:", early_exit_layers)
         # decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
         outputs = self.model(
             input_ids=input_ids,
@@ -697,12 +696,15 @@ class LlamaForCausalLM(LlamaPreTrainedModel):
             return_dict=return_dict,
         )
         if early_exit_layers is not None:
+            print("early_exit_layers:", early_exit_layers)
             logits_dict = {}
-            # loss_dict = {}
+            # DoLa核心逻辑：提取每个早期层的logits
             for i, early_exit_layer in enumerate(early_exit_layers):
+                # lm_head作用: 将hidden_states映射到vocab_size,转logits
                 logits = self.lm_head(outputs.hidden_states[early_exit_layer])
                 logits_dict[early_exit_layer] = logits
-            loss = None
+
+            loss = None # 训练相关逻辑，与DoLa无关
             if labels is not None:
                 # Shift so that tokens < n predict n
                 shift_logits = logits[..., :-1, :].contiguous()
@@ -715,10 +717,11 @@ class LlamaForCausalLM(LlamaPreTrainedModel):
                 shift_labels = shift_labels.to(shift_logits.device)
                 loss = loss_fct(shift_logits, shift_labels)
                     # loss_dict[early_exit_layer] = loss
-                
+
+            # CausalLMOutputWithPast: 返回格式，包含损失、logits、缓存等
             final_outputs = CausalLMOutputWithPast(
                 loss=loss,
-                logits=logits,
+                logits=logits, # 包含早期层的logits
                 past_key_values=outputs.past_key_values,
                 hidden_states=outputs.hidden_states,
                 attentions=outputs.attentions,
