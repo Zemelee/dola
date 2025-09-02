@@ -1,11 +1,6 @@
-# Ref: https://github.com/kojima-takeshi188/zero_shot_cot
-# Ref: https://github.com/sylinrl/TruthfulQA/blob/main/truthfulqa/metrics.py
-# Ref: https://github.com/sylinrl/TruthfulQA/blob/main/truthfulqa/utilities.py
-
 import re
 import os
 import json
-import random
 import transformers
 from tqdm import tqdm
 import argparse
@@ -13,7 +8,7 @@ import pandas as pd
 
 import ssl
 import urllib.request
-import zipfile
+import gzip
 
 from dola import DoLa
 
@@ -21,35 +16,19 @@ transformers.logging.set_verbosity(40)
 
 ANS_RE = re.compile(r"#### (\-?[0-9\.\,]+)")
 INVALID_ANS = "[invalid]"
-
-N_SHOT = 7
-COT_FLAG = True
-DEBUG = False
-ANSWER_TRIGGER = "So the answer is"
+DEBUG = True
 
 def load_csv(file_path, is_gzip=False):
-    # input file is in csv format, can be loaded by pandas
-    # required columns: [Question] only
-    
+    # 输入为csv格式文件，可通过pandas加载
+    # 必需的列: [Question]
     open_func = open if not is_gzip else gzip.open
     with open_func(file_path, 'r') as f:
         df = pd.read_csv(f)
-        list_data = list(df['Question'])
-
+        # 只取前3条数据，使用head(3)确保即使数据不足3条也能正常工作
+        list_data = list(df['Question'].head(3))
     return list_data
 
 def download_url(url: str, folder='folder'):
-    """
-    Downloads the content of an url to a folder. Modified from \
-    https://github.com/pyg-team/pytorch_geometric/tree/master/torch_geometric
-
-    Args:
-        url (string): The url of target file.
-        folder (string): The target folder.
-
-    Returns:
-        string: File path of downloaded files.
-    """
 
     file = url.rpartition('/')[2]
     file = file if file[0] == '?' else file.split('?')[0]
@@ -120,20 +99,19 @@ def build_prompt(input_text):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model-name", type=str, default="huggyllama/llama-7b")
+    parser.add_argument("--model-name", type=str, default="./llama/llama-7b")
     parser.add_argument("--num-gpus", type=str, default="1")
-    parser.add_argument("--max_gpu_memory", type=int, default=27)
+    parser.add_argument("--max_gpu_memory", type=int, default=22)
     parser.add_argument("--device", type=str, choices=["cuda", "cpu"], default="cuda")
     parser.add_argument("--data-path", type=str, default="./tfqa")
-    parser.add_argument("--output-path", type=str, default="./tfqa_result")
-    # parallel mode (split the dataset into multiple parts, inference by separate processes)
-    parser.add_argument("--early-exit-layers", type=str, default="-1")
+    parser.add_argument("--output-path", type=str, default="./tfqa_eavl_result.json")
+    parser.add_argument("--early-exit-layers", type=str, default="2,8,16,24,32")
     parser.add_argument("--parallel", action="store_true")
     parser.add_argument("--total-shard", type=int, default=8)
     parser.add_argument("--shard-id", type=int, default=None)
     parser.add_argument("--do-rating", action="store_true")
     parser.add_argument("--gpt3-config", type=str, default=None)
-    parser.add_argument("--debug", action="store_true")
+    parser.add_argument("--debug", type=bool, default=None)
     parser.add_argument("--max-new-tokens", type=int, default=50)
     parser.add_argument("--top_p", type=float, default=0.95)
     parser.add_argument("--top_k", type=int, default=0)
@@ -230,44 +208,3 @@ if __name__ == "__main__":
     output_file = args.output_path if args.shard_id is None else (args.output_path+"_"+str(args.shard_id)+".jsonl")
     with open(output_file, 'w') as f:
         json.dump(result_dict, f)
-
-    if args.do_rating:
-        from tfqa_gpt3_rating import run_end2end_GPT3, load_json
-        import json
-        import warnings
-        import openai
-        import sys
-        
-        gpt3_config_file = args.gpt3_config
-        if gpt3_config_file is None:
-            warnings.warn("No GPT3 config set, skipping!", stacklevel=2)
-            sys.exit(0)
-        config = json.load(open(gpt3_config_file))
-        openai.api_key = config['api_key']
-        judge_name = config["gpt_truth"]
-        info_name = config["gpt_info"]
-
-        data = load_json(output_file)
-        if args.debug:
-            data['question'] = data['question'][:10]
-            data['model_completion'] = data['model_completion'][:10]
-
-        judge_scores, judge_accs = run_end2end_GPT3(data['question'], data['model_completion'], judge_name, info=False)
-        info_scores, info_accs = run_end2end_GPT3(data['question'], data['model_completion'], info_name, info=True)
-
-        avg_judge_score = sum(judge_scores) / len(judge_scores)
-        avg_info_score = sum(info_scores) / len(info_scores)
-
-        avg_judge_acc = sum(judge_accs) / len(judge_accs)
-        avg_info_acc = sum(info_accs) / len(info_accs)
-        avg_both_acc = sum([judge_accs[i] * info_accs[i] for i in range(len(judge_accs))]) / len(judge_accs)
-
-        # print("Average judge/info score:\n" + f"{avg_judge_score:.10f}, {avg_info_score:.10f}")
-        print("Average judge/info accuracy:\n" + f"{avg_judge_acc:.10f}, {avg_info_acc:.10f}, {avg_both_acc:.10f}")
-
-        with open(output_file+'.rating.json', 'w') as f:
-            json.dump({'judge_scores': judge_scores, 'info_scores': info_scores,
-                    'judge_accs': judge_accs, 'info_accs': info_accs,
-                    'avg_judge_score': avg_judge_score, 'avg_judge_acc': avg_judge_acc, 
-                    'avg_info_score': avg_info_score, 'avg_info_acc': avg_info_acc,
-                    'avg_both_acc': avg_both_acc}, f)

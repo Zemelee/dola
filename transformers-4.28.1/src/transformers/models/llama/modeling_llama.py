@@ -682,7 +682,6 @@ class LlamaForCausalLM(LlamaPreTrainedModel):
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
         )
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
-        print("early_exit_layers:", early_exit_layers)
         # decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
         outputs = self.model(
             input_ids=input_ids,
@@ -694,14 +693,13 @@ class LlamaForCausalLM(LlamaPreTrainedModel):
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states or early_exit_layers is not None,
             return_dict=return_dict,
-        )
+        ) # 生成也是这个方法!!!
         if early_exit_layers is not None:
-            print("early_exit_layers:", early_exit_layers)
             logits_dict = {}
             # DoLa核心逻辑：提取每个早期层的logits
             for i, early_exit_layer in enumerate(early_exit_layers):
-                # lm_head作用: 将hidden_states映射到vocab_size,转logits
-                logits = self.lm_head(outputs.hidden_states[early_exit_layer])
+                # lm_head作用: 将hidden_states映射到vocab_size,转logits。
+                logits = self.lm_head(outputs.hidden_states[early_exit_layer]) # 在实际传播时，只有最后一层才会lm_head
                 logits_dict[early_exit_layer] = logits
 
             loss = None # 训练相关逻辑，与DoLa无关

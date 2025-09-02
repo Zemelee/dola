@@ -1246,7 +1246,7 @@ class GenerationMixin:
         model_kwargs = generation_config.update(**kwargs)  # All unused kwargs must be model kwargs
         generation_config.validate()
         self._validate_model_kwargs(model_kwargs.copy())
-        input("src/transformers/generation/utils.py/1249>>>")
+
         # 2. Set generation parameters if not already defined
         logits_processor = logits_processor if logits_processor is not None else LogitsProcessorList()
         stopping_criteria = stopping_criteria if stopping_criteria is not None else StoppingCriteriaList()
@@ -2632,9 +2632,9 @@ class GenerationMixin:
             num_base_layers = 1
             premature_layer_dist = {}
         elif candidate_premature_layers is not None:
-            early_exit_layers = candidate_premature_layers + [mature_layer]
+            early_exit_layers = candidate_premature_layers + [mature_layer] # [2, 8, 16, 24, 32]
             num_base_layers = len(candidate_premature_layers)
-            premature_layer_dist = {l:0 for l in candidate_premature_layers}
+            premature_layer_dist = {l:0 for l in candidate_premature_layers} # {2: 0, 8: 0, 16: 0, 24: 0}
         else:
             raise ValueError("You must specify either `base_layer` or `candidate_premature_layers`")
         
@@ -2659,7 +2659,7 @@ class GenerationMixin:
                 return_dict=True,
                 output_attentions=output_attentions,
                 output_hidden_states=output_hidden_states,
-                early_exit_layers=early_exit_layers,
+                early_exit_layers=early_exit_layers, # [2, 8, 16, 24, 32]
             )
             # dict_outputs包含early_exit_layers的隐藏状态
             # outputs包含注意力等
@@ -2705,7 +2705,7 @@ class GenerationMixin:
                 premature_layer = candidate_premature_layers[int(js_divs.argmax().cpu().item())]
                 premature_layer_dist[premature_layer] += 1
 
-                base_logits = dict_outputs[premature_layer][:, -1, :]
+                base_logits = dict_outputs[premature_layer][:, -1, :] # 分别表示:第0个样本，末尾token对下一词的预测，所有词的分数
                 final_logits = dict_outputs[mature_layer][:, -1, :]
                 if relative_top > 0.0:
                     final_logits = self.relative_top_filter(final_logits, relative_top)

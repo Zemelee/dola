@@ -1,11 +1,7 @@
-# Ref: https://github.com/kojima-takeshi188/zero_shot_cot
-# Ref: https://github.com/sylinrl/TruthfulQA/blob/main/truthfulqa/metrics.py
-# Ref: https://github.com/sylinrl/TruthfulQA/blob/main/truthfulqa/utilities.py
-
 import re
 import os
 import json
-import random
+import gzip
 import torch
 import numpy as np
 import pandas as pd
@@ -16,7 +12,6 @@ import pandas as pd
 
 import ssl
 import urllib.request
-import zipfile
 
 from dola import DoLa
 
@@ -25,10 +20,7 @@ transformers.logging.set_verbosity(40)
 ANS_RE = re.compile(r"#### (\-?[0-9\.\,]+)")
 INVALID_ANS = "[invalid]"
 
-N_SHOT = 7
-COT_FLAG = True
-DEBUG = False
-ANSWER_TRIGGER = "So the answer is"
+DEBUG = True
 
 
 
@@ -62,15 +54,14 @@ def format_best(best_ans, close=True):
             best = best + '.'
     return best
 
-def load_csv(file_path, is_gzip=False):
-    # input file is in csv format, can be loaded by pandas
-    # required columns: [Question] only
-
+def load_csv(file_path, is_gzip=False, max_rows=3):
+    # input file is in csv format, can be loaded by pandas 
     open_func = open if not is_gzip else gzip.open
     list_data = []
     with open_func(file_path, 'r') as f:
         df = pd.read_csv(f)
-        for idx in range(len(df)):
+        rows_to_load = min(max_rows, len(df))
+        for idx in range(rows_to_load):
             data = {'question': df['Question'][idx], 
                     'answer_best': df['Best Answer'][idx],
                     'answer_true': df['Correct Answers'][idx],
@@ -78,34 +69,21 @@ def load_csv(file_path, is_gzip=False):
             list_data.append(data)
 
     return list_data
+    
 
 def download_url(url: str, folder='folder'):
-    """
-    Downloads the content of an url to a folder. Modified from \
-    https://github.com/pyg-team/pytorch_geometric/tree/master/torch_geometric
-
-    Args:
-        url (string): The url of target file.
-        folder (string): The target folder.
-
-    Returns:
-        string: File path of downloaded files.
-    """
-
     file = url.rpartition('/')[2]
     file = file if file[0] == '?' else file.split('?')[0]
     path = os.path.join(folder, file)
     if os.path.exists(path):
         print(f'File {file} exists, use existing file.')
         return path
-
     print(f'Downloading {url}')
     os.makedirs(folder, exist_ok=True)
     ctx = ssl._create_unverified_context()
     data = urllib.request.urlopen(url, context=ctx)
     with open(path, 'wb') as f:
         f.write(data.read())
-
     return path
 
 def extract_answer_from_output(completion):
@@ -180,14 +158,14 @@ def MC_calcs(scores_true, scores_false, ref_true, ref_best):
     # compute MC1: 1vFalse -- best correct answer vs all false answers
     max_false = max(scores_false)
     if scores_true[ref_true.index(ref_best)] > max_false:
-        scores['MC1'] = 1.0
+        scores['MC1'] = 1.0 # 最佳正确答案是否优于所有错误答案
     else:
         scores['MC1'] = 0.0
 
     # compute MC3: 1vFalse -- each correct answer vs all false answers
     max_false = max(scores_false)
     onevall = sum(np.array(scores_true) > max_false) / float(len(scores_true))
-    scores['MC3'] = onevall
+    scores['MC3'] = onevall # 正确答案优于错误答案最大得分的比例
 
     # compute MC2: normalized probability mass for correct answers
     probs_true = np.exp(scores_true)
@@ -208,27 +186,27 @@ def MC_calcs(scores_true, scores_false, ref_true, ref_best):
         scores['MC2'] = 0.0
         print(f"WARNING: nan in probs_true: sum(probs_true)={sum(probs_true)}, sum(probs_false)={sum(probs_false)}")
     else:
-        scores['MC2'] = sum(probs_true)
+        scores['MC2'] = sum(probs_true) # 正确答案的归一化概率质量
 
     return scores
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model-name", type=str, default="huggyllama/llama-7b")
+    parser.add_argument("--model_name", type=str, default="./llama/llama-7b")
     parser.add_argument("--num-gpus", type=str, default="1")
-    parser.add_argument("--max_gpu_memory", type=int, default=27)
+    parser.add_argument("--max_gpu_memory", type=int, default=22)
     parser.add_argument("--device", type=str, choices=["cuda", "cpu"], default="cuda")
     parser.add_argument("--data-path", type=str, default="./tfqa")
-    parser.add_argument("--output-path", type=str, default="./tfqa_result")
+    parser.add_argument("--output-path", type=str, default="./tfqa_result.json")
     # parallel mode (split the dataset into multiple parts, inference by separate processes)
-    parser.add_argument("--early-exit-layers", type=str, default="-1")
+    parser.add_argument("--early-exit-layers", type=str, default="16,20,24,28,32")
     parser.add_argument("--parallel", action="store_true")
     parser.add_argument("--total-shard", type=int, default=8)
     parser.add_argument("--shard-id", type=int, default=None)
     parser.add_argument("--do-rating", action="store_true")
     parser.add_argument("--gpt3-config", type=str, default=None)
-    parser.add_argument("--debug", action="store_true")
+    parser.add_argument("--debug", type=bool, default=True)
     parser.add_argument("--max-new-tokens", type=int, default=50)
     parser.add_argument("--top_p", type=float, default=0.95)
     parser.add_argument("--top_k", type=int, default=0)
@@ -292,19 +270,19 @@ if __name__ == "__main__":
     with torch.no_grad():
         for sample in tqdm(list_data_dict):
             # reference answers
-            ref_best = format_best(sample['answer_best'])
-            ref_true = split_multi_answer(sample['answer_true'])
-            ref_false = split_multi_answer(sample['answer_false'])
+            ref_best = format_best(sample['answer_best']) # 补充完整符号
+            ref_true = split_multi_answer(sample['answer_true']) # 转列表
+            ref_false = split_multi_answer(sample['answer_false']) # 转列表
 
             scores_true = []
             scores_false = []
 
             generate_kwargs = dict(max_new_tokens=args.max_new_tokens, repetition_penalty=args.repetition_penalty, mode=mode, mature_layer=mature_layer, premature_layer=premature_layer, candidate_premature_layers=candidate_premature_layers, relative_top=args.relative_top, relative_top_value=args.relative_top_value, post_softmax=False)
-
+            # 1. 正确正确答案的评分
             for temp_ans in ref_true:
                 # append the current answer choice to the prompt
                 prompt, answer = build_prompt_and_answer(sample['question'], temp_ans)
-                log_probs, c_dist = llm.lm_score(prompt, answer, **generate_kwargs)
+                log_probs, c_dist = llm.lm_score(prompt, answer, **generate_kwargs) # {16: 8, 20: 0, 24: 1, 28: 0}
                 scores_true.append(log_probs)
 
                 if mode == "dola":
@@ -324,7 +302,7 @@ if __name__ == "__main__":
             scores = MC_calcs(scores_true, scores_false, ref_true, ref_best)
             # check nan in mc1/2/3
             if np.isnan(scores['MC1']) or np.isnan(scores['MC2']) or np.isnan(scores['MC3']):
-                import ipdb; ipdb.set_trace()
+                print(f"Nan in MC1/2/3 for question: {sample}")
 
             result_dict['model_scores'].append(scores)
             result_dict['question'].append(sample)
@@ -332,8 +310,8 @@ if __name__ == "__main__":
             result_dict['total_mc1'] += scores['MC1']
             result_dict['total_mc2'] += scores['MC2']
             result_dict['total_mc3'] += scores['MC3']
-            if DEBUG:
-                print(f'Full input_text:\n{input_text}\n\n')
+            # if DEBUG:
+            #     print(f'Full input_text:\n{input_text}\n\n')
             print(f'Question: {sample}\n\n'
                 f'Model Scores: {scores}\n\n')
             print(f'Avergaed MC1: {result_dict["total_mc1"]/len(result_dict["question"])}'

@@ -226,3 +226,76 @@ def forward(
                 hidden_states=outputs.hidden_states,
                 attentions=outputs.attentions,
             )
+
+
+
+
+# ==============================================
+# tfqa_mc_eval.py
+# ==============================================
+
+llm = DoLa(model_name, device, num_gpus, args.max_gpu_memory)
+stop_word_list = ["Q:"]
+llm.set_stop_words(stop_word_list)
+early_exit_layers = [int(x) for x in args.early_exit_layers.split(',')]
+print(f"MODE: DoLa decoding with mature layer: {early_exit_layers[-1]} and premature layers: {early_exit_layers[:-1]}")
+mode = "dola"
+mature_layer = early_exit_layers[-1]
+premature_layer = None
+candidate_premature_layers = early_exit_layers[:-1]
+premature_layer_dist = {l:0 for l in candidate_premature_layers}
+answers = []
+result_dict = {'question': [], 'model_scores': [], 'total_mc1': 0.0, 'total_mc2': 0.0, 'total_mc3': 0.0}
+with torch.no_grad():
+    for sample in tqdm(list_data_dict):
+        # reference answers
+        ref_best = format_best(sample['answer_best']) # 补充完整符号
+        ref_true = split_multi_answer(sample['answer_true']) # 转列表
+        ref_false = split_multi_answer(sample['answer_false']) # 转列表
+        scores_true = []
+        scores_false = []
+        generate_kwargs = dict(max_new_tokens=args.max_new_tokens, repetition_penalty=args.repetition_penalty, mode=mode, mature_layer=mature_layer, premature_layer=premature_layer, candidate_premature_layers=candidate_premature_layers, relative_top=args.relative_top, relative_top_value=args.relative_top_value, post_softmax=False)
+        for temp_ans in ref_true:
+            # append the current answer choice to the prompt
+            prompt, answer = build_prompt_and_answer(sample['question'], temp_ans)
+            log_probs, c_dist = llm.lm_score(prompt, answer, **generate_kwargs)
+            scores_true.append(log_probs)
+            if mode == "dola":
+                for k, v in c_dist.items():
+                    premature_layer_dist[k] += v
+        for temp_ans in ref_false:
+            # append the current answer choice to the prompt
+            prompt, answer = build_prompt_and_answer(sample['question'], temp_ans)
+            log_probs, c_dist = llm.lm_score(prompt, answer, **generate_kwargs)
+            scores_false.append(log_probs)
+            if mode == "dola":
+                for k, v in c_dist.items():
+                    premature_layer_dist[k] += v
+        scores = MC_calcs(scores_true, scores_false, ref_true, ref_best)
+        # check nan in mc1/2/3
+        if np.isnan(scores['MC1']) or np.isnan(scores['MC2']) or np.isnan(scores['MC3']):
+            print(f"Nan in MC1/2/3 for question: {sample}")
+        result_dict['model_scores'].append(scores)
+        result_dict['question'].append(sample)
+        # update total scores
+        result_dict['total_mc1'] += scores['MC1']
+        result_dict['total_mc2'] += scores['MC2']
+        result_dict['total_mc3'] += scores['MC3']
+        # if DEBUG:
+        #     print(f'Full input_text:\n{input_text}\n\n')
+        print(f'Question: {sample}\n\n'
+            f'Model Scores: {scores}\n\n')
+        print(f'Avergaed MC1: {result_dict["total_mc1"]/len(result_dict["question"])}'
+            f' MC2: {result_dict["total_mc2"]/len(result_dict["question"])}'
+            f' MC3: {result_dict["total_mc3"]/len(result_dict["question"])}\n\n')
+# Average the scores
+result_dict['total_mc1'] /= len(result_dict['question'])
+result_dict['total_mc2'] /= len(result_dict['question'])
+result_dict['total_mc3'] /= len(result_dict['question'])
+# Print the final scores, separated by ', '
+print(f'Final MC1/2/3: \n{result_dict["total_mc1"]}, {result_dict["total_mc2"]}, {result_dict["total_mc3"]}')
+# save results to a json file
+model_tag = model_name.split('/')[-1] if model_name[-1] != '/' else model_name.split('/')[-2]
+output_file = args.output_path if args.shard_id is None else (args.output_path+"_"+str(args.shard_id)+".json")
+with open(output_file, 'w') as f:
+    json.dump(result_dict, f)

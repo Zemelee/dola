@@ -175,10 +175,9 @@ class DoLa:
             elif mode == 'dola':
                 # 每个候选早期层被选中的次数 {0:0, 2:0,,,, 16:0}
                 premature_layer_dist = {l:0 for l in candidate_premature_layers}
-                premature_layers = [] # 每个 token 对应的选中早期层
                 # transformers/src/transformers/models/llama/modeling_llama.py LlamaForCausalLM.forward()
-                # dict_outputs含早期层的logits outputs含模型的最终输出
-                dict_outputs, outputs = self.model(
+                # dict_outputs含早期层的logits，{早期1:(1, seq_len, vocab),早期2,早期3} outputs含模型的最终输出
+                dict_outputs, _ = self.model(
                     input_ids=input_ids,
                     return_dict=True,
                     output_attentions=False,
@@ -186,16 +185,17 @@ class DoLa:
                     # 提前输出所有候选早期层和晚期层的 logits
                     early_exit_layers=candidate_premature_layers + [mature_layer],
                 )
-                print("self.model(·) 已结束...")
-                # 对于每个 token，动态选取与成熟层差异最大的层。[1,1199]/[1,1253]
+                print("向前传播已结束...")
+                premature_layers = [] # 每个 token 对应的选中早期层
+                # 对于每个答案 token，动态选取与成熟层差异最大的层 构成{t1:16,t2:8...}
                 for seq_i in range(prefix_ids.shape[-1] - 1, input_ids.shape[-1] - 1): # 前缀文本的last token 的索引~输入序列last token 的索引
                     # 1. dict_outputs[i][:, seq_i, :]：当前token在第i层的 logits
                     # 按0维堆叠: (num_premature_layers, batch_size, vocab_size)
-                    stacked_premature_layers = torch.stack([dict_outputs[i][:, seq_i, :] for i in candidate_premature_layers], dim=0)
-                    
+                    stacked_premature_layers = torch.stack([dict_outputs[i][:, seq_i, :] for i in candidate_premature_layers], dim=0) # (4,1,32000)
+
                     # 2. 归一化当前token在成熟层的logits (batch_size, vocab_size)
                     softmax_mature_layer = F.softmax(dict_outputs[mature_layer][:, seq_i, :], dim=-1)  # shape: (batch_size, num_features)
-                    
+
                     # 3. 归一化当前token在候选早期层的logits (num_premature_layers, batch_size, vocab_size)
                     softmax_premature_layers = F.softmax(stacked_premature_layers, dim=-1)  # shape: (num_premature_layers, batch_size, num_features)
 
@@ -219,18 +219,18 @@ class DoLa:
                     # 选择 JS 散度最大的候选早期层作为当前 token 的对比层 argmax()返回最大值的索引
                     premature_layer = candidate_premature_layers[int(js_divs.argmax().cpu().item())]
                     premature_layer_dist[premature_layer] += 1 # 该早期层被选中的次数+1
-                    premature_layers.append(premature_layer)
+                    premature_layers.append(premature_layer) # [0,4,8,12,4,12...],len=num_answer_tokens
 
-                # 创建与 成熟层logits 形状相同的0张量 (1, seq_len, vocab_size) 存早期层的logits
-                # dict_outputs[mature_layer]:成熟层 logits
+                # base_logits(num_answer_tokens, vocab_size)
+                # dict_outputs[mature_layer]:成熟层 logits shape=(1, seq_len, vocab_size)
                 # [0, prefix_ids.shape[-1] - 1:-1]:从样本1中的提示结束到序列结束的所有 token(答案部分)
                 base_logits = torch.zeros_like(dict_outputs[mature_layer][0, prefix_ids.shape[-1] - 1:-1])
                 # 答案 't1 t2 t3...' premature_layers[4, 2, 8] 表示t1使用第4层的logits
                 for i, l in enumerate(premature_layers):
-                   # 为答案部分的每个token选择对应的早期层logits
-                   base_logits[i] = dict_outputs[l][0, prefix_ids.shape[-1] - 1 + i]
-                # 提取答案部分的 logits(num_answer_tokens, vocab_size) 
-                final_logits = dict_outputs[mature_layer][0, prefix_ids.shape[-1] - 1:-1]
+                   # 从 dict_outputs 第l层的logits中 提取第0个样本、第i个答案token的 logits
+                   base_logits[i] = dict_outputs[l][0, prefix_ids.shape[-1]-1 + i] # base_logits的每一行是每个答案token的不同层的logits
+                # 提取成熟层答案部分的logits 只是切片一次性取出，没用循环而已 (num_answer_tokens, vocab_size) 
+                final_logits = dict_outputs[mature_layer][0, prefix_ids.shape[-1]-1:-1]
                 # 对成熟层和每个选中的对比层的 logits 分别应用 log_softmax
                 final_logits = final_logits.log_softmax(dim=-1)
                 base_logits = base_logits.log_softmax(dim=-1)

@@ -46,14 +46,15 @@ def set_seed(seed):
 
 
 # 此脚本中模型未生成新token，仅对给定的正确答案和错误答案进行forward。
-# 每个token的hidden_state通过lm_head转换为logits，logits.shape=(1, seq_len, vocab_size)。
+# 每个token的hidden_state通过lm_head转换为logits，一层的logits.shape=(1, seq_len, vocab_size)，LLaMA-7B共32层。
 # 自回归处理序列时，注意力掩码确保只考虑当前及之前的token，防止“看到”未来token。
-# 每个位置的token都会生成logits，预测下一个token的得分。
-# 对于答案部分的每个token，通过JS散度选择与成熟层差异最大的早期层logits，计算diff_logits。
-# 分别计算正误答案的log_probs.sum()，若正确答案的概率高于所有错误答案的概率，则记为模型选择正确。
-# 如果标记正确，说明模型在处理正确答案时，早期层的logits与成熟层logits差异最大，错误答案的层间差异不足。
-
-# 如果早期层完全错误（无关token高概率），diff_logits会过大，但这不一定反映模型的整体能力
+# 每个位置的token生成32个logits，预测下一个token的得分。
+# 对于答案部分的每个token，通过JSD选择与成熟层概率分布差异最大的早期层，得到 base_logits & final_logits。
+# diff_logits = final_logits - base_logits（[num_answer_tokens, vocab_size]）。
+# 从diff_logits中提取正确答案token的得分并求和，得到log_probs。
+# 若正确答案的log_probs高于所有错误答案的log_probs，则记为模型选择正确（is_cor=True）。
+# is_cor=True表明DoLa的对比解码增强了正确答案的事实性，使其在成熟层有更高概率，而错误答案的概率被抑制。
+# 如果早期层给无关token高概率，diff_logits可能过大，导致log_probs偏高，但合理设计的错误答案（如你的CSV数据集）可减少这种影响，反映模型的事实性能力。
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
